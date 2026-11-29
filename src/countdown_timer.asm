@@ -68,6 +68,15 @@ B_RESET         EQU .3                  ; RA3
         goto    INICIO
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : ISR
+; Función  : Rutina de servicio de interrupción por desborde de Timer1 (0,5 s).
+;            Respalda el contexto (W, STATUS, PCLATH), limpia TMR1IF, recarga
+;            Timer1 con 0x0BDC, activa la bandera F_MEDIO y restaura el contexto.
+; Entradas : PIR1<TMR1IF> (evento de interrupción de hardware), W, STATUS, PCLATH.
+; Salidas  : PIR1<TMR1IF> = 0, TMR1H:TMR1L = 0x0BDC, BANDERAS<F_MEDIO> = 1;
+;            W, STATUS y PCLATH restaurados (usa W_TEMP, STATUS_TEMP, PCLATH_TEMP).
+;-------------------------------------------------------------------------------
         ORG     0x0004
 ISR
         movwf   W_TEMP                  ; Guardar W sin alterar flags
@@ -98,6 +107,16 @@ ISR_SALIR
         retfie
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : INICIO
+; Función  : Configura el hardware del microcontrolador tras el reset: puertos
+;            digitales, direcciones de E/S, estado inicial de displays y alarma,
+;            variables de la FSM/botones y arranque de Timer1 con interrupciones.
+; Entradas : Ninguna (vector de reset y constantes T_INI, T1_RECARGA_H/L).
+; Salidas  : ADCON1, CMCON, TRISA..TRISC, PORTB, PORTC, T1CON, TMR1H:TMR1L,
+;            PIE1, PIR1 e INTCON configurados; ESTADO = EST_CONFIG,
+;            T_PROG = T_REST = T_INI y resto de variables limpias en 0.
+;-------------------------------------------------------------------------------
 INICIO
         ; --- Configuración en Banco 1 ---
         BANKSEL ADCON1
@@ -142,6 +161,14 @@ INICIO
         bsf     INTCON, GIE             ; Habilitar interrupciones globales
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : LAZO_PRINCIPAL
+; Función  : Bucle infinito coordinador del sistema. Atiende la bandera de 0,5 s,
+;            ejecuta un ciclo de multiplexado de displays (10 ms), lee botones
+;            con antirrebote y procesa eventos de pulsación en la FSM.
+; Entradas : BANDERAS<F_MEDIO>, BTN_EVENTO (más las entradas de cada subrutina).
+; Salidas  : Ninguna (lazo continuo; delega los cambios a las subrutinas).
+;-------------------------------------------------------------------------------
 LAZO_PRINCIPAL
         btfsc   BANDERAS, F_MEDIO       ; ¿Se cumplieron 0,5 s?
         call    PROCESAR_TIEMPO         ; Sí: actualizar fase, cuenta o alarma
@@ -156,6 +183,16 @@ LAZO_PRINCIPAL
         goto    LAZO_PRINCIPAL
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : PROCESAR_TIEMPO
+; Función  : Atiende cada tic de 0,5 s. Limpia F_MEDIO, conmuta F_FASE y, según
+;            ESTADO, decrementa T_REST cada 1 s en CUENTA (activando FIN al
+;            llegar a 0) o alterna la alarma durante T_ALARMA segundos en FIN.
+; Entradas : BANDERAS<F_MEDIO, F_FASE>, ESTADO, T_REST, CONT_ALARMA.
+; Salidas  : BANDERAS<F_MEDIO> = 0, BANDERAS<F_FASE> invertido; actualiza según
+;            el estado T_REST, CONT_ALARMA, ESTADO y PORTC<3:2> (LED y buzzer).
+;            Modifica W y STATUS.
+;-------------------------------------------------------------------------------
 PROCESAR_TIEMPO
         bcf     BANDERAS, F_MEDIO       ; Limpiar bandera de 0,5 s
         movlw   (1 << F_FASE)           ; Alternar bit F_FASE (0 <-> 1)
@@ -214,6 +251,15 @@ TIEMPO_FIN_ON
         return
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : LEER_BOTONES
+; Función  : Muestrea los botones en PORTA<3:0> (activos en bajo), aplica
+;            antirrebote exigiendo 3 lecturas consecutivas iguales (20 ms a
+;            10 ms/ciclo) y detecta flancos de pulsación (0 -> 1).
+; Entradas : PORTA<3:0>, BTN_PREV_RAW, BTN_CNT, BTN_ESTABLE.
+; Salidas  : BTN_EVENTO (bits en 1 para pulsaciones nuevas), BTN_RAW,
+;            BTN_PREV_RAW, BTN_CNT y BTN_ESTABLE actualizados. Modifica W, STATUS.
+;-------------------------------------------------------------------------------
 LEER_BOTONES
         clrf    BTN_EVENTO              ; Sin eventos por defecto
         comf    PORTA, W                ; Invertir lógica: pulsado (0) -> 1
@@ -246,6 +292,17 @@ BTN_CAMBIO
         movwf   BTN_CNT
         return
 
+
+;-------------------------------------------------------------------------------
+; Rutina   : PROCESAR_BOTONES
+; Función  : Ejecuta las transiciones y acciones de la máquina de estados según
+;            el estado actual y el botón pulsado (ajuste de T_PROG, inicio,
+;            pausa, reanudación, reinicio o silenciamiento de alarma).
+; Entradas : ESTADO, BTN_EVENTO, T_PROG.
+; Salidas  : Según transición, actualiza ESTADO, T_PROG, T_REST, PORTC<3:2>
+;            (vía IR_A_CONFIG) y Timer1/BANDERAS (vía REINICIAR_T1).
+;            Modifica W y STATUS.
+;-------------------------------------------------------------------------------
 PROCESAR_BOTONES
         movf    ESTADO, W
         xorlw   EST_CONFIG
@@ -343,6 +400,13 @@ EVT_FIN
         return                          ; UP y DOWN sin efecto
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : IR_A_CONFIG
+; Función  : Apaga las salidas de alarma (LED y zumbador) y cambia la FSM al
+;            estado EST_CONFIG conservando el tiempo programado en T_PROG.
+; Entradas : Ninguna.
+; Salidas  : PORTC<2> = 0, PORTC<3> = 0, ESTADO = EST_CONFIG. Modifica W.
+;-------------------------------------------------------------------------------
 IR_A_CONFIG
         bcf     PORTC, 2                ; Apagar LED de alarma
         bcf     PORTC, 3                ; Apagar zumbador
@@ -351,6 +415,14 @@ IR_A_CONFIG
         return
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : REINICIAR_T1
+; Función  : Reinicia Timer1 de forma atómica (deshabilitando GIE brevemente)
+;            para iniciar un intervalo limpio de 0,5 s y sincronizar F_FASE.
+; Entradas : Constantes T1_RECARGA_H y T1_RECARGA_L.
+; Salidas  : TMR1H:TMR1L = 0x0BDC, PIR1<TMR1IF> = 0, BANDERAS<F_MEDIO> = 0,
+;            BANDERAS<F_FASE> = 0, T1CON<TMR1ON> = 1, INTCON<GIE> = 1. Modifica W.
+;-------------------------------------------------------------------------------
 REINICIAR_T1
         bcf     INTCON, GIE             ; Deshabilitar interrupciones con seguridad
         btfsc   INTCON, GIE
@@ -369,6 +441,16 @@ REINICIAR_T1
         return
 
 
+;-------------------------------------------------------------------------------
+; Rutina   : REFRESCAR_DISPLAYS
+; Función  : Determina el número a mostrar (T_PROG, T_REST o 00) y el parpadeo
+;            según ESTADO y F_FASE; multiplexa decenas y unidades (5 ms cada uno)
+;            o mantiene ambos displays apagados durante 10 ms exactos.
+; Entradas : ESTADO, T_PROG, T_REST, BANDERAS<F_FASE>.
+; Salidas  : PORTB (patrón 7 segmentos), PORTC<1:0> (selección de comunes),
+;            VAL_MOSTRAR, DECENAS, UNIDADES. Modifica W, STATUS, INDICE, PCLATH,
+;            DLY_EXT y DLY_INT.
+;-------------------------------------------------------------------------------
 REFRESCAR_DISPLAYS
         ; Determinar valor y visibilidad según el estado
         movf    ESTADO, W
@@ -439,6 +521,14 @@ DISP_APAGADO
         call    RETARDO_5MS
         return
 
+
+;-------------------------------------------------------------------------------
+; Rutina   : BIN_A_BCD
+; Función  : Convierte un valor binario de 8 bits (0..99) a sus dígitos
+;            decimales (decenas y unidades) mediante restas sucesivas de 10.
+; Entradas : W = valor binario a convertir (0..99).
+; Salidas  : DECENAS (0..9), UNIDADES (0..9). Modifica W y STATUS.
+;-------------------------------------------------------------------------------
 BIN_A_BCD
         clrf    DECENAS
         movwf   UNIDADES
@@ -451,6 +541,16 @@ BCD_LAZO
         incf    DECENAS, F
         goto    BCD_LAZO
 
+
+;-------------------------------------------------------------------------------
+; Rutina   : TABLA_7SEG
+; Función  : Decodifica un dígito BCD (0..9) a su código de 7 segmentos en
+;            lógica activa en alto (bits 0..6 = a..g), con manejo seguro de
+;            cruces de límite de 256 palabras en PCLATH.
+; Entradas : W = dígito BCD (0..9).
+; Salidas  : W = patrón de 7 segmentos correspondiente. Modifica INDICE, PCLATH
+;            y STATUS.
+;-------------------------------------------------------------------------------
 TABLA_7SEG
         movwf   INDICE
         movlw   HIGH T_SEG_INICIO
@@ -472,6 +572,15 @@ T_SEG_INICIO
         retlw   0x7F                    ; 8 -> a,b,c,d,e,f,g
         retlw   0x6F                    ; 9 -> a,b,c,d,f,g
 
+
+;-------------------------------------------------------------------------------
+; Rutina   : RETARDO_5MS
+; Función  : Genera una pausa bloqueante aproximada de 5,00 ms con Fosc = 4 MHz
+;            (Tcy = 1 us) mediante dos bucles anidados.
+; Entradas : Ninguna.
+; Salidas  : Ninguna (retardo temporal de ~5 ms). Deja DLY_EXT = 0, DLY_INT = 0;
+;            modifica W y STATUS.
+;-------------------------------------------------------------------------------
 RETARDO_5MS
         movlw   .10
         movwf   DLY_EXT

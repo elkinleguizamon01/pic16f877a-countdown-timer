@@ -117,7 +117,7 @@ El firmware deshabilita los comparadores y las entradas analógicas por defecto 
 ├── hardware/
 │   └── temporizador_pic16f877a.pdsprj   # Esquemático y banco de pruebas en Proteus 8
 ├── docs/
-│   └── preview.gif                      # Captura de simulación (opcional)
+│   └── preview.gif                      # videos de funcionamiento y pruebas
 └── README.md
 ```
 
